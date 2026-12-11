@@ -551,11 +551,18 @@ so git never reuses an expired one.
 lowercased and without `.git`, so `https://github.com/xtruder/homelab.git`
 reads `github/token/project-xtruder-homelab`: one permission set per
 repository, each requested and approved on its own. git sends the path only
-with `useHttpPath`. A repository whose path the catalog doesn't list is
-refused before any request is filed. Without placeholders, git's per-URL
-credential sections pick the path instead; they match the remote URL at whole
-path segments, so a section for one repository must include `.git` when the
-remote does.
+with `useHttpPath`. Before filing a Grant Request, the helper checks the
+catalog. To opt in to fallback, pass a literal path or template with
+`--fallback-path`. The helper uses it only if the catalog lists the fallback
+and confirms the primary role is absent. For example, to use an owner role:
+
+```ini
+    helper = "!bao-cred git-credential --fallback-path github/token/project-{owner} github/token/project-{owner}-{repo}"
+```
+
+Without placeholders, git's per-URL credential sections pick the path
+instead. They match the remote URL at whole path segments, so a section
+for one repository must include `.git` when the remote does.
 
 Git passes the operation (`get`, `store`, `erase`) after the helper's
 arguments. `get` answers with username `x-access-token` and the `token` field

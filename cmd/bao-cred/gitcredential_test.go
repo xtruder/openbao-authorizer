@@ -61,7 +61,7 @@ func TestGitCredentialAnswersWithTheToken(t *testing.T) {
 	openBao := fakeGitHubToken(t, func() bool { return true })
 	setupEnvironment(t, "", openBao.URL)
 
-	got, err := runGitCredential(t, "protocol=https\nhost=github.com\npath=example/app.git\n\n", "github/token/project-a", "get")
+	got, err := runGitCredential(t, "protocol=https\nhost=github.com\n\n", "github/token/project-a", "get")
 	want := "username=x-access-token\npassword=ghs_installation\npassword_expiry_utc=1794564000\n"
 	if err != nil || got != want {
 		t.Fatalf("get = %q, %v; want %q", got, err, want)
@@ -125,6 +125,7 @@ func TestExpandGitCredentialPath(t *testing.T) {
 		"org":                            "",
 		"org/..":                         "",
 		"org/a%2Fb":                      "",
+		"{owner}/{repo}":                 "",
 	} {
 		got, err := expandGitCredentialPath("github/token/project-{owner}-{repo}", urlPath)
 		if want == "" {
@@ -155,11 +156,11 @@ func TestGitCredentialTemplateServesEachRepository(t *testing.T) {
 	}
 }
 
-func TestGitCredentialTemplateRefusesRepositoriesWithoutACredential(t *testing.T) {
+func TestGitCredentialDoesNotInferOwnerFallback(t *testing.T) {
 	authorizer := newFakeAuthorizer(t)
 	authorizer.grantables = []*authorizerv1.Grantable{{
 		Name: "github-token", Path: "github/token/project-*",
-		Paths: []string{"github/token/project-a", "github/token/project-xtruder-homelab"},
+		Paths: []string{"github/token/project-other", "github/token/project-xtruder-homelab"},
 	}}
 	openBao := fakeGitHubTokenAt(t, "github/token/project-other-repo", func() bool { return false })
 	setupEnvironment(t, authorizer.url, openBao.URL)
@@ -171,5 +172,97 @@ func TestGitCredentialTemplateRefusesRepositoriesWithoutACredential(t *testing.T
 
 	if len(authorizer.inputs()) != 0 {
 		t.Fatal("filed a request for a repository without a credential")
+	}
+}
+
+func TestGitCredentialUsesExplicitFallbackPath(t *testing.T) {
+	const repoPath = "github/token/project-offlinehacker-graph"
+	const otherRepoPath = "github/token/project-offlinehacker-dotfiles"
+	const primary = "github/token/project-{owner}-{repo}"
+	t.Run("owner template", func(t *testing.T) {
+		testGitCredentialFallback(t, repoPath, "github/token/project-offlinehacker", otherRepoPath,
+			"--fallback-path", "github/token/project-{owner}", primary, "get")
+	})
+	t.Run("template on another mount", func(t *testing.T) {
+		testGitCredentialFallback(t, repoPath, "github-enterprise/token/team-offlinehacker", "github/token/project-offlinehacker",
+			"--fallback-path", "github-enterprise/token/team-{owner}", primary, "get")
+	})
+	t.Run("literal path", func(t *testing.T) {
+		testGitCredentialFallback(t, repoPath, "github/token/shared", otherRepoPath,
+			"--fallback-path", "github/token/shared", repoPath, "get")
+	})
+}
+
+func testGitCredentialFallback(t *testing.T, repoPath, fallbackPath, otherRepoPath string, arguments ...string) {
+	t.Helper()
+	authorizer := newFakeAuthorizer(t)
+	authorizer.grantables = []*authorizerv1.Grantable{{
+		Name: "github-token", Path: "*",
+		Paths: []string{fallbackPath, otherRepoPath},
+	}}
+	authorizer.created = testRequest(item("item-1", fallbackPath, pending))
+	authorizer.watches = []watchScript{{messages: []*authorizerv1.WatchGrantRequestResponse{
+		snapshot(item("item-1", fallbackPath, approved)),
+	}}}
+	openBao := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/v1/" + repoPath:
+			response.WriteHeader(http.StatusForbidden)
+		case "/v1/" + fallbackPath:
+			if authorizer.watchCount() > 0 {
+				_, _ = fmt.Fprint(response, `{"data":{"token":"ghs_owner"}}`)
+				return
+			}
+			response.WriteHeader(http.StatusForbidden)
+		default:
+			response.WriteHeader(http.StatusBadRequest)
+		}
+		_, _ = fmt.Fprint(response, `{"errors":["permission denied"]}`)
+	}))
+	t.Cleanup(openBao.Close)
+	setupEnvironment(t, authorizer.url, openBao.URL)
+
+	got, err := runGitCredential(t, "protocol=https\nhost=github.com\npath=offlinehacker/graph.git\n\n", arguments...)
+	if err != nil || got != "username=x-access-token\npassword=ghs_owner\n" {
+		t.Fatalf("get = %q, %v", got, err)
+	}
+
+	want := &authorizerv1.CreateGrantRequestRequest{
+		Reason: "git access to https://github.com/offlinehacker/graph.git",
+		Items:  []*authorizerv1.PermissionItemInput{{Path: fallbackPath, Capabilities: []string{"read"}}},
+	}
+	if filed := authorizer.inputs(); len(filed) != 1 || !proto.Equal(filed[0], want) {
+		t.Fatalf("filed %v, want %v", filed, want)
+	}
+}
+
+func TestGitCredentialTemplateKeepsCatalogedRepositoryRole(t *testing.T) {
+	const ownerPath = "github/token/project-offlinehacker"
+	const repoPath = ownerPath + "-graph"
+	authorizer := newFakeAuthorizer(t)
+	authorizer.grantables = []*authorizerv1.Grantable{{
+		Name: "github-token", Path: "github/token/project-*",
+		Paths: []string{ownerPath, repoPath},
+	}}
+	authorizer.created = testRequest(item("item-1", repoPath, pending))
+	authorizer.watches = []watchScript{{messages: []*authorizerv1.WatchGrantRequestResponse{
+		snapshot(item("item-1", repoPath, rejected)),
+	}}}
+	openBao := fakeGitHubTokenAt(t, repoPath, func() bool { return false })
+	setupEnvironment(t, authorizer.url, openBao.URL)
+
+	got, err := runGitCredential(t, "protocol=https\nhost=github.com\npath=offlinehacker/graph.git\n\n",
+		"--fallback-path", "github/token/project-{owner}", "github/token/project-{owner}-{repo}", "get")
+	if got != "" || exitCode(err) != exitNotGranted {
+		t.Fatalf("get = %q, %v; want rejected repository Grant", got, err)
+	}
+
+	want := &authorizerv1.CreateGrantRequestRequest{
+		Reason: "git access to https://github.com/offlinehacker/graph.git",
+		Items:  []*authorizerv1.PermissionItemInput{{Path: repoPath, Capabilities: []string{"read"}}},
+	}
+	if filed := authorizer.inputs(); len(filed) != 1 || !proto.Equal(filed[0], want) {
+		t.Fatalf("filed %v, want %v", filed, want)
 	}
 }

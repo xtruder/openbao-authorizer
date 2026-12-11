@@ -13,9 +13,9 @@ import (
 )
 
 func newGitCredentialCommand() *cobra.Command {
-	var field string
+	var field, fallbackPath string
 	command := &cobra.Command{
-		Use:   "git-credential [--field FIELD] <openbao-path> get|store|erase",
+		Use:   "git-credential [--field FIELD] [--fallback-path PATH] <openbao-path> get|store|erase",
 		Short: "Act as a git credential helper that answers with an OpenBao credential",
 		Long: `Implements git's credential helper protocol: get reads <openbao-path> and
 answers with username x-access-token and the field FIELD (default token) as
@@ -29,9 +29,11 @@ reason from BAO_REASON, else "git access to <url>", and waits for a decision.
 
 {owner} and {repo} in the path become the first two segments of the URL's
 path, lowercased and without .git, so one helper serves every repository; git
-sends the path only with useHttpPath. A repository whose path the catalog
-doesn't list is refused before a request is filed. git passes the operation
-after the arguments in the helper's command:
+sends the path only with useHttpPath. Before filing a request, the helper
+checks the catalog. --fallback-path supplies a second path or template.
+The fallback is used only when the catalog lists it and confirms the primary
+path is absent.
+git passes the operation after the arguments in the helper's command:
 
   [credential "https://github.com"]
       useHttpPath = true
@@ -49,7 +51,7 @@ after the arguments in the helper's command:
 		RunE: func(command *cobra.Command, arguments []string) error {
 			switch arguments[1] {
 			case "get":
-				return runGitCredentialGet(command.Context(), identityFlag(command), arguments[0], field,
+				return runGitCredentialGet(command.Context(), identityFlag(command), arguments[0], fallbackPath, field,
 					command.InOrStdin(), command.OutOrStdout(), command.ErrOrStderr())
 			case "store", "erase":
 				// Credentials expire within the hour; there is nothing to keep.
@@ -62,20 +64,19 @@ after the arguments in the helper's command:
 	}
 
 	command.Flags().StringVar(&field, "field", "token", "dot path of the field that holds the password")
+	command.Flags().StringVar(&fallbackPath, "fallback-path", "", "OpenBao path or template to use if the primary path is absent from the catalog")
 	return command
 }
 
-func runGitCredentialGet(ctx context.Context, identity, path, field string, stdin io.Reader, stdout, stderr io.Writer) error {
+func runGitCredentialGet(ctx context.Context, identity, path, fallbackPath, field string, stdin io.Reader, stdout, stderr io.Writer) error {
 	request, err := readGitCredentialRequest(stdin)
 	if err != nil {
 		return err
 	}
 
-	templated := strings.Contains(path, "{owner}") || strings.Contains(path, "{repo}")
-	if templated {
-		if path, err = expandGitCredentialPath(path, request["path"]); err != nil {
-			return err
-		}
+	primaryPath, err := expandGitCredentialPath(path, request["path"])
+	if err != nil {
+		return err
 	}
 
 	reason := grantReason("")
@@ -84,16 +85,31 @@ func runGitCredentialGet(ctx context.Context, identity, path, field string, stdi
 	}
 
 	opts := options{
-		identity: identity, path: path, reason: reason,
+		identity: identity, path: primaryPath, reason: reason,
 		capabilities: []string{"read"}, timeout: defaultApprovalTimeout,
 	}
-	if templated {
+	if primaryPath != path || fallbackPath != "" {
 		opts.beforeRequest = func(ctx context.Context, authorizer *authorizerClient) error {
-			return checkCatalog(ctx, authorizer, opts.path, "%s isn't in the catalog, so this repository has no credential; known: %s")
+			return checkCatalog(ctx, authorizer, primaryPath, "%s isn't in the catalog, so this repository has no credential; known: %s")
 		}
 	}
 
 	data, err := credentials(ctx, opts, stderr)
+	if missing, ok := errors.AsType[*catalogPathMissing](err); ok && fallbackPath != "" {
+		resolvedFallback, expandErr := expandGitCredentialPath(fallbackPath, request["path"])
+		if expandErr != nil {
+			return expandErr
+		}
+
+		if missing.lists(resolvedFallback) {
+			// The catalog already confirmed the fallback role. Still use the
+			// normal read and Grant flow for that exact path.
+			opts.path = resolvedFallback
+			opts.beforeRequest = nil
+			data, err = credentials(ctx, opts, stderr)
+		}
+	}
+
 	if err != nil {
 		return err
 	}
@@ -105,7 +121,7 @@ func runGitCredentialGet(ctx context.Context, identity, path, field string, stdi
 
 	password, err := scalar(value)
 	if err != nil || password == "" || strings.ContainsAny(password, "\n\x00") {
-		return fmt.Errorf("%s at %s is not a usable password", field, path)
+		return fmt.Errorf("%s at %s is not a usable password", field, opts.path)
 	}
 
 	answer := "username=x-access-token\npassword=" + password + "\n"
@@ -119,23 +135,38 @@ func runGitCredentialGet(ctx context.Context, identity, path, field string, stdi
 	return err
 }
 
-// expandGitCredentialPath fills {owner} and {repo} in path from the first
-// two segments of the requested URL's path, lowercased, without .git.
+// expandGitCredentialPath leaves literal paths alone and fills {owner} and
+// {repo} from the URL's first two path segments, lowercased, without .git.
 func expandGitCredentialPath(path, urlPath string) (string, error) {
+	owner, repo, err := gitCredentialRepository(urlPath)
+	expanded := strings.NewReplacer("{owner}", owner, "{repo}", repo).Replace(path)
+	// Invalid URLs yield empty replacements, so any placeholder still changes
+	// the path. Only literal paths can ignore the parse error.
+	if expanded == path {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	return expanded, nil
+}
+
+func gitCredentialRepository(urlPath string) (string, string, error) {
 	segments := strings.Split(strings.Trim(urlPath, "/"), "/")
 	if len(segments) < 2 || segments[0] == "" || segments[1] == "" {
-		return "", errors.New("git sent no owner/repo path; set credential.useHttpPath = true for this host")
+		return "", "", errors.New("git sent no owner/repo path; set credential.useHttpPath = true for this host")
 	}
 
 	owner := strings.ToLower(segments[0])
 	repo := strings.ToLower(strings.TrimSuffix(segments[1], ".git"))
 	for _, value := range []string{owner, repo} {
 		if !gitPathSegment(value) {
-			return "", fmt.Errorf("unsupported owner or repository name %q", value)
+			return "", "", fmt.Errorf("unsupported owner or repository name %q", value)
 		}
 	}
 
-	return strings.NewReplacer("{owner}", owner, "{repo}", repo).Replace(path), nil
+	return owner, repo, nil
 }
 
 // gitPathSegment allows the characters GitHub allows in owner and

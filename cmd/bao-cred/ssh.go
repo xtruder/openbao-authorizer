@@ -606,7 +606,27 @@ func checkCatalog(ctx context.Context, authorizer *authorizerClient, path, messa
 		return nil
 	}
 
-	return fmt.Errorf(message, path, strings.Join(known, ", "))
+	return &catalogPathMissing{message: message, path: path, known: known, grantables: grantables}
+}
+
+type catalogPathMissing struct {
+	message    string
+	path       string
+	known      []string
+	grantables []grantableOutput
+}
+
+func (err *catalogPathMissing) Error() string {
+	return fmt.Sprintf(err.message, err.path, strings.Join(err.known, ", "))
+}
+
+func (err *catalogPathMissing) lists(path string) bool {
+	for _, grantable := range err.grantables {
+		if slices.Contains(grantable.Paths, path) {
+			return true
+		}
+	}
+	return false
 }
 
 // sshRoles returns the sorted role names that the catalog discovered under
