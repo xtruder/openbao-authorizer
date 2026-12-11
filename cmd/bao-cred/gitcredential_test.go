@@ -214,10 +214,12 @@ func testGitCredentialFallback(t *testing.T, repoPath, fallbackPath, otherRepoPa
 				_, _ = fmt.Fprint(response, `{"data":{"token":"ghs_owner"}}`)
 				return
 			}
+
 			response.WriteHeader(http.StatusForbidden)
 		default:
 			response.WriteHeader(http.StatusBadRequest)
 		}
+
 		_, _ = fmt.Fprint(response, `{"errors":["permission denied"]}`)
 	}))
 	t.Cleanup(openBao.Close)

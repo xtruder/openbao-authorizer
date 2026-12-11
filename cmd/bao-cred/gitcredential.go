@@ -145,6 +145,7 @@ func expandGitCredentialPath(path, urlPath string) (string, error) {
 	if expanded == path {
 		return path, nil
 	}
+
 	if err != nil {
 		return "", err
 	}

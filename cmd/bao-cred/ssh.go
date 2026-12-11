@@ -626,6 +626,7 @@ func (err *catalogPathMissing) lists(path string) bool {
 			return true
 		}
 	}
+
 	return false
 }
 
